@@ -1,8 +1,14 @@
 import { shell } from 'electron'
 import { createServer, request as httpRequest } from 'node:http'
 import { request as httpsRequest } from 'node:https'
+import { json } from 'node:stream/consumers'
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
-import { endpoint, type AccessToken, type Connection } from '../shared/connections'
+import {
+  belongsToConnection,
+  endpoint,
+  type AccessToken,
+  type Connection
+} from '../shared/connections'
 import { Store, type Credential } from './store'
 import { connectionSession, connectionTLS } from './network'
 import { accessHeaders } from './access'
@@ -80,19 +86,11 @@ export class Sessions {
             reject(new RequestError(status))
             return
           }
-          let json = ''
-          response.setEncoding('utf8')
-          response.on('error', reject)
-          response.on('data', (chunk) => {
-            json += chunk
-          })
-          response.on('end', () => {
-            try {
-              resolve(JSON.parse(json) as T)
-            } catch {
-              reject(new Error('Invalid WebUI session response.'))
-            }
-          })
+          // Never include response contents (which can contain credentials) in errors.
+          void json(response).then(
+            (value) => resolve(value as T),
+            () => reject(new Error('Invalid WebUI session response.'))
+          )
         }
       )
       request.on('error', reject)
@@ -271,19 +269,42 @@ export class Sessions {
         guest.isDestroyed() ||
         details.webContentsId !== guest.id ||
         details.frame !== guest.mainFrame ||
+        !belongsToConnection(guest.getURL(), connection.url) ||
         details.method !== 'POST' ||
         details.statusCode !== 200 ||
         !details.url.startsWith(root) ||
         !paths.has(details.url.slice(root.length)) ||
-        this.store.credentials[connection.id] ||
+        (details.url === root + 'sessions/refresh/browser' &&
+          this.store.credentials[connection.id]) ||
         this.browsers.has(connection.id)
       )
         return
+      const version = this.versions.get(connection.id) ?? 0
       void this.signInWithBrowser(connection.id).catch((error) => {
-        if (!guest.isDestroyed()) this.failed(connection.id, String(error))
+        if (!guest.isDestroyed() && version === (this.versions.get(connection.id) ?? 0))
+          this.failed(connection.id, String(error))
       })
     })
     guest.once('destroyed', () => profile.webRequest.onCompleted(null))
+  }
+
+  // The connection profile supplies HttpOnly cookies only for identity and approval.
+  // The verifier and all native credentials stay in the main process.
+  private async browserRequest<T>(connection: Connection, sessionId?: string): Promise<T> {
+    const path = sessionId ? 'sessions/' + encodeURIComponent(sessionId) + '/authorize' : ''
+    const response = await connectionSession(connection).fetch(
+      endpoint(connection.url, 'api/v1/auths/' + path),
+      {
+        method: sessionId ? 'POST' : 'GET',
+        credentials: 'include',
+        headers: { Origin: new URL(connection.url).origin },
+        redirect: 'error',
+        cache: 'no-store',
+        signal: AbortSignal.timeout(20000)
+      }
+    )
+    if (!response.ok) throw new RequestError(response.status)
+    return response.json() as Promise<T>
   }
 
   async signInWithBrowser(id: string, provider?: string): Promise<boolean> {
@@ -291,6 +312,7 @@ export class Sessions {
     const version = this.versions.get(id) ?? 0
     const connection = this.connection(id)
     const profile = connectionSession(connection)
+    let embeddedUser: string | undefined
     if (provider === undefined) {
       const cookies = await profile.cookies.get({
         url: endpoint(connection.url, 'api/v1/auths/'),
@@ -298,6 +320,20 @@ export class Sessions {
         httpOnly: true
       })
       if (!cookies.length) return false
+      // Transitional servers set HttpOnly cookies AND return a bearer to WebUI.
+      // Their existing signedIn(token) bridge owns the login. Do not pair twice.
+      const identity = await this.browserRequest<{ id: string; role: string; token?: string }>(
+        connection
+      )
+      this.unchanged(id, version)
+      if (identity.token || !identity.id || !['admin', 'user'].includes(identity.role)) return false
+      const current = this.store.credentials[id]
+      if (current) {
+        if (current.userId === identity.id) return true
+        await this.signedOut(id)
+        throw new Error('Sign out before changing accounts.')
+      }
+      embeddedUser = identity.id
     } else {
       const config = await this.request<{
         features?: { auth_sessions?: boolean }
@@ -346,7 +382,7 @@ export class Sessions {
             consumed ||
             request.method !== 'GET' ||
             url.pathname !== path ||
-            returnedState.length !== state.length ||
+            Buffer.byteLength(returnedState) !== Buffer.byteLength(state) ||
             !timingSafeEqual(Buffer.from(returnedState), Buffer.from(state)) ||
             !code ||
             code.length > 8192
@@ -389,23 +425,10 @@ export class Sessions {
         )
         code = await callback
       } else {
-        // The guest already completed password, LDAP, MFA or an embedded OAuth
-        // flow. Only the approval request uses its HttpOnly cookies.
-        const approval = await profile.fetch(
-          endpoint(
-            connection.url,
-            'api/v1/auths/sessions/' + encodeURIComponent(pending.session_id) + '/authorize'
-          ),
-          {
-            method: 'POST',
-            credentials: 'include',
-            headers: { Origin: new URL(connection.url).origin },
-            redirect: 'error',
-            signal: AbortSignal.timeout(20000)
-          }
+        const result = await this.browserRequest<{ redirect_uri: string }>(
+          connection,
+          pending.session_id
         )
-        if (!approval.ok) throw new RequestError(approval.status)
-        const result = (await approval.json()) as { redirect_uri: string }
         const redirect = new URL(result.redirect_uri)
         const value = redirect.searchParams.get('code')
         if (
@@ -435,7 +458,8 @@ export class Sessions {
       this.unchanged(id, version)
       const info = await this.request<{ id: string }>(id, 'api/v1/auths/', result.token)
       const existing = this.store.credentials[id]
-      if (existing && existing.userId !== info.id)
+      this.unchanged(id, version)
+      if ((existing && existing.userId !== info.id) || (embeddedUser && embeddedUser !== info.id))
         throw new Error('Sign out before changing accounts.')
       await this.accept(id, result, info.id, version, provider === undefined)
       return true
