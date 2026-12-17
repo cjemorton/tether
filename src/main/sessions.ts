@@ -1,4 +1,4 @@
-import { shell } from 'electron'
+import { BrowserWindow, shell } from 'electron'
 import { createServer, request as httpRequest } from 'node:http'
 import { request as httpsRequest } from 'node:https'
 import { json } from 'node:stream/consumers'
@@ -20,6 +20,15 @@ interface SessionResponse {
   refresh_token: string
   refresh_expires_at: number
 }
+
+export function confirmationPopup(connection: Connection, url: string): boolean {
+  if (!belongsToConnection(url, connection.url)) return false
+  const root = new URL(endpoint(connection.url, 'oauth/')).pathname
+  const path = new URL(url).pathname
+  return path.startsWith(root) && /^[a-zA-Z0-9_-]+\/reauth$/.test(path.slice(root.length))
+}
+
+class ConfirmationRequired extends Error {}
 
 class RequestError extends Error {
   constructor(readonly status: number) {
@@ -195,18 +204,18 @@ export class Sessions {
   private async renew(id: string, force: boolean): Promise<AccessToken | null> {
     const current = this.store.credentials[id]
     if (!current) return null
-    // Logins saved before WebUI supported sessions must be upgraded before the relay can connect.
-    if (!current.sessionId) return this.signedIn(id, current.token)
     const version = this.versions.get(id) ?? 0
-    if (
-      !force &&
-      !current.refreshRequestId &&
-      (current.expiresAt === null || current.expiresAt > Date.now() / 1000 + 90)
-    ) {
-      return { token: current.token, expiresAt: current.expiresAt }
-    }
-    if (!current.refreshToken) return { token: current.token, expiresAt: current.expiresAt }
     try {
+      // An upgraded server may reject the saved token before it can issue a session.
+      if (!current.sessionId) return await this.signedIn(id, current.token)
+      if (
+        !force &&
+        !current.refreshRequestId &&
+        (current.expiresAt === null || current.expiresAt > Date.now() / 1000 + 90)
+      ) {
+        return { token: current.token, expiresAt: current.expiresAt }
+      }
+      if (!current.refreshToken) return { token: current.token, expiresAt: current.expiresAt }
       current.refreshRequestId ??= randomUUID()
       // Persist before sending so a restart can repeat the exact rotation request.
       await this.store.saveCredentials()
@@ -222,7 +231,11 @@ export class Sessions {
       )
       return await this.accept(id, response, current.userId, version, current.embedded)
     } catch (error) {
-      if (error instanceof RequestError && [401, 403].includes(error.status)) {
+      if (
+        error instanceof RequestError &&
+        [401, 403].includes(error.status) &&
+        this.store.credentials[id] === current
+      ) {
         this.unchanged(id, version)
         await this.signedOut(id, false)
       }
@@ -279,6 +292,15 @@ export class Sessions {
         this.browsers.has(connection.id)
       )
         return
+      // Bound logins issue the access cookie only after the first successful
+      // browser refresh. That response is already watched above.
+      if (
+        Object.entries(details.responseHeaders ?? {}).some(
+          ([name, values]) =>
+            name.toLowerCase() === 'x-webui-session-binding' && values.includes('required')
+        )
+      )
+        return
       const version = this.versions.get(connection.id) ?? 0
       void this.signInWithBrowser(connection.id).catch((error) => {
         if (!guest.isDestroyed() && version === (this.versions.get(connection.id) ?? 0))
@@ -303,6 +325,10 @@ export class Sessions {
         signal: AbortSignal.timeout(20000)
       }
     )
+    if (sessionId && response.status === 403) {
+      const error = (await response.json().catch(() => null)) as { detail?: string } | null
+      if (error?.detail === 'reauthentication_required') throw new ConfirmationRequired()
+    }
     if (!response.ok) throw new RequestError(response.status)
     return response.json() as Promise<T>
   }
@@ -334,14 +360,15 @@ export class Sessions {
         throw new Error('Sign out before changing accounts.')
       }
       embeddedUser = identity.id
-    } else {
-      const config = await this.request<{
-        features?: { auth_sessions?: boolean }
-        oauth?: { providers?: Record<string, unknown> }
-      }>(id, 'api/config')
-      this.unchanged(id, version)
-      // Legacy servers may not advertise providers at all. Let their own login page handle OAuth.
-      if (!config.features?.auth_sessions) return false
+    }
+    const config = await this.request<{
+      features?: { auth_sessions?: boolean }
+      oauth?: { providers?: Record<string, unknown> }
+    }>(id, 'api/config')
+    this.unchanged(id, version)
+    // Keep embedded sign-in working when native sessions are disabled or unsupported.
+    if (!config.features?.auth_sessions) return false
+    if (provider !== undefined) {
       if (!Object.hasOwn(config.oauth?.providers ?? {}, provider))
         throw new Error('This WebUI does not support this sign-in provider.')
       if (
@@ -373,6 +400,7 @@ export class Sessions {
     const address = server.address()
     if (!address || typeof address === 'string') throw new Error('Could not open sign-in callback')
     const redirectURI = 'http://127.0.0.1:' + address.port + path
+    let confirmation: BrowserWindow | undefined
     let timer: ReturnType<typeof setTimeout> | undefined
     try {
       const callback = new Promise<string>((resolve, reject) => {
@@ -431,23 +459,54 @@ export class Sessions {
         )
         code = await callback
       } else {
-        const result = await this.browserRequest<{ redirect_uri: string }>(
-          connection,
-          pending.session_id
-        )
-        const redirect = new URL(result.redirect_uri)
-        const value = redirect.searchParams.get('code')
-        if (
-          redirect.origin + redirect.pathname !== redirectURI ||
-          redirect.username ||
-          redirect.password ||
-          redirect.hash ||
-          redirect.searchParams.get('state') !== state ||
-          !value ||
-          value.length > 8192
-        )
-          throw new Error('Invalid WebUI sign-in callback.')
-        code = value
+        try {
+          const result = await this.browserRequest<{ redirect_uri: string }>(
+            connection,
+            pending.session_id
+          )
+          const redirect = new URL(result.redirect_uri)
+          const value = redirect.searchParams.get('code')
+          if (
+            redirect.origin + redirect.pathname !== redirectURI ||
+            redirect.username ||
+            redirect.password ||
+            redirect.hash ||
+            redirect.searchParams.get('state') !== state ||
+            !value ||
+            value.length > 8192
+          )
+            throw new Error('Invalid WebUI sign-in callback.')
+          code = value
+        } catch (error) {
+          if (!(error instanceof ConfirmationRequired)) throw error
+          this.unchanged(id, version)
+          // A restored browser can outlive the five-minute login window.
+          // Resume this same PKCE request in its profile, without a native bridge.
+          const webPreferences = {
+            session: profile,
+            sandbox: true,
+            contextIsolation: true,
+            nodeIntegration: false,
+            webviewTag: false
+          }
+          confirmation = new BrowserWindow({
+            width: 352,
+            height: 320,
+            useContentSize: true,
+            webPreferences
+          })
+          const cancel = this.browsers.get(id)
+          if (cancel) confirmation.once('closed', cancel)
+          confirmation.webContents.setWindowOpenHandler(({ url }) =>
+            confirmationPopup(connection, url)
+              ? { action: 'allow', overrideBrowserWindowOptions: { webPreferences } }
+              : { action: 'deny' }
+          )
+          await confirmation.loadURL(
+            endpoint(connection.url, 'auth/sessions/' + encodeURIComponent(pending.session_id))
+          )
+          code = await callback
+        }
       }
       this.unchanged(id, version)
       const result = await this.request<SessionResponse>(
@@ -472,6 +531,7 @@ export class Sessions {
     } finally {
       clearTimeout(timer)
       this.browsers.delete(id)
+      if (confirmation && !confirmation.isDestroyed()) confirmation.destroy()
       server.closeAllConnections()
       server.close()
     }

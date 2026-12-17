@@ -30,7 +30,7 @@ import type { TerminalTarget } from '../shared/terminal'
 import { ManagedService } from './process/managedService'
 import { spawnPty } from './process/nativePty'
 import { attachTerminal } from './process/terminalChannel'
-import { Sessions } from './sessions'
+import { confirmationPopup, Sessions } from './sessions'
 import { connectionSession, validateConnection } from './network'
 import { accessCookies, accessHeaders, isAccessLogin } from './access'
 import { OpenTerminal, openTerminalDestination, type TerminalHandle } from './terminal'
@@ -904,6 +904,7 @@ export class Connections {
         return { action: 'deny' }
       }
       if (
+        confirmationPopup(connection, url) ||
         (accessSignIn && (url.startsWith('https://') || url === 'about:blank')) ||
         (legacySignIn &&
           disposition === 'new-window' &&
