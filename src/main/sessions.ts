@@ -340,10 +340,11 @@ export class Sessions {
         oauth?: { providers?: Record<string, unknown> }
       }>(id, 'api/config')
       this.unchanged(id, version)
+      // Legacy servers may not advertise providers at all. Let their own login page handle OAuth.
+      if (!config.features?.auth_sessions) return false
       if (!Object.hasOwn(config.oauth?.providers ?? {}, provider))
         throw new Error('This WebUI does not support this sign-in provider.')
       if (
-        !config.features?.auth_sessions ||
         Object.keys(connection.headers ?? {}).length > 0 ||
         (await accessHeaders(profile, endpoint(connection.url, 'api/config'), connection)).Cookie
       )
@@ -364,6 +365,11 @@ export class Sessions {
         resolve()
       })
     })
+    // Another login may have finished its own preflight while the port was binding.
+    if (this.browsers.has(id)) {
+      server.close()
+      return false
+    }
     const address = server.address()
     if (!address || typeof address === 'string') throw new Error('Could not open sign-in callback')
     const redirectURI = 'http://127.0.0.1:' + address.port + path
