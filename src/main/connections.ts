@@ -267,7 +267,12 @@ export class Connections {
     }
     const view = this.views.get(id)
     const connection = this.store.connections.find((item) => item.id === id)
-    if (view && connection && belongsToConnection(view.webContents.getURL(), connection.url)) {
+    if (
+      view &&
+      connection &&
+      !this.sessions.credential(id)?.embedded &&
+      belongsToConnection(view.webContents.getURL(), connection.url)
+    ) {
       view.webContents.send('tether:token', access)
     }
     this.emit()
@@ -661,9 +666,12 @@ export class Connections {
     ipcMain.handle('tether:login', (event, token: string) =>
       this.sessions.signedIn(this.guestSender(event), token)
     )
-    ipcMain.handle('tether:refresh', (event, force?: boolean) =>
-      this.sessions.refresh(this.guestSender(event), force === true)
-    )
+    ipcMain.handle('tether:refresh', (event, force?: boolean) => {
+      const id = this.guestSender(event)
+      // Cookie-authenticated WebUI renews itself. Its paired bearer stays in the main process.
+      if (this.sessions.credential(id)?.embedded) return null
+      return this.sessions.refresh(id, force === true)
+    })
     ipcMain.handle('tether:logout', (event) => this.sessions.signedOut(this.guestSender(event)))
     ipcMain.handle('tether:theme', async (event, value: unknown) => {
       const id = this.guestSender(event)
@@ -752,6 +760,7 @@ export class Connections {
       }
     })
     this.views.set(connection.id, view)
+    this.sessions.watchSignIn(connection, view.webContents)
     view.webContents.on('did-finish-load', () => {
       view.webContents.setZoomFactor(this.store.general.uiScale)
     })

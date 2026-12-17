@@ -31,8 +31,21 @@ export function isAccessLogin(address: string, connectionURL: string): boolean {
   }
 }
 
+const webuiCookies = new Set([
+  'token',
+  'refresh_token',
+  'mfa_challenge',
+  'device_cookie',
+  'oauth_session_id',
+  'oauth_id_token',
+  'owui-session',
+  'oui-session'
+])
+
 export async function accessCookies(profile: Session, url: string): Promise<Electron.Cookie[]> {
-  return profile.cookies.get({ url })
+  // Native requests may need gateway cookies, but must never carry WebUI credentials.
+  const cookies = await profile.cookies.get({ url })
+  return cookies.filter(({ name }) => !webuiCookies.has(name))
 }
 
 export async function accessHeaders(

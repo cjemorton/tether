@@ -30,6 +30,7 @@ export interface Credential {
   refreshToken?: string
   refreshRequestId?: string
   refreshExpiresAt?: number
+  embedded?: boolean
 }
 
 export class Store {

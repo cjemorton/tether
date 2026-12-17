@@ -1,9 +1,10 @@
 import { shell } from 'electron'
-import { createServer } from 'node:http'
+import { createServer, request as httpRequest } from 'node:http'
+import { request as httpsRequest } from 'node:https'
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { endpoint, type AccessToken, type Connection } from '../shared/connections'
 import { Store, type Credential } from './store'
-import { connectionSession } from './network'
+import { connectionSession, connectionTLS } from './network'
 import { accessHeaders } from './access'
 
 interface SessionResponse {
@@ -48,24 +49,55 @@ export class Sessions {
     method?: string
   ): Promise<T> {
     const connection = this.connection(id)
-    const response = await connectionSession(connection).fetch(endpoint(connection.url, path), {
-      method: method ?? (body === undefined ? 'GET' : 'POST'),
-      credentials: 'omit',
-      headers: {
-        ...(await accessHeaders(
-          connectionSession(connection),
-          endpoint(connection.url, path),
-          connection
-        )),
-        ...(token ? { Authorization: 'Bearer ' + token } : {}),
-        ...(body === undefined ? {} : { 'Content-Type': 'application/json' })
-      },
-      body: body === undefined ? undefined : JSON.stringify(body),
-      redirect: 'error',
-      signal: AbortSignal.timeout(20000)
+    // Chromium adds browser Fetch Metadata even to Session.fetch with cookies
+    // omitted. Use the native transport for bearer operations, as the relay does.
+    const url = new URL(endpoint(connection.url, path))
+    const send = url.protocol === 'https:' ? httpsRequest : httpRequest
+    const headers = await accessHeaders(connectionSession(connection), url.href, connection)
+    const data = body === undefined ? undefined : JSON.stringify(body)
+    return new Promise<T>((resolve, reject) => {
+      const request = send(
+        url,
+        {
+          ...connectionTLS(connection),
+          method: method ?? (data === undefined ? 'GET' : 'POST'),
+          headers: {
+            ...headers,
+            ...(token ? { Authorization: 'Bearer ' + token } : {}),
+            ...(data === undefined
+              ? {}
+              : {
+                  'Content-Type': 'application/json',
+                  'Content-Length': Buffer.byteLength(data)
+                })
+          },
+          signal: AbortSignal.timeout(20000)
+        },
+        (response) => {
+          const status = response.statusCode ?? 0
+          if (status < 200 || status >= 300) {
+            response.resume()
+            reject(new RequestError(status))
+            return
+          }
+          let json = ''
+          response.setEncoding('utf8')
+          response.on('error', reject)
+          response.on('data', (chunk) => {
+            json += chunk
+          })
+          response.on('end', () => {
+            try {
+              resolve(JSON.parse(json) as T)
+            } catch {
+              reject(new Error('Invalid WebUI session response.'))
+            }
+          })
+        }
+      )
+      request.on('error', reject)
+      request.end(data)
     })
-    if (!response.ok) throw new RequestError(response.status)
-    return response.json() as Promise<T>
   }
 
   private unchanged(id: string, version: number): void {
@@ -77,7 +109,8 @@ export class Sessions {
     id: string,
     response: SessionResponse,
     userId: string,
-    version: number
+    version: number,
+    embedded = false
   ): Promise<AccessToken> {
     this.unchanged(id, version)
     if (
@@ -95,7 +128,8 @@ export class Sessions {
       token: response.token,
       expiresAt: response.expires_at,
       refreshToken: response.refresh_token,
-      refreshExpiresAt: response.refresh_expires_at
+      refreshExpiresAt: response.refresh_expires_at,
+      embedded
     }
     this.store.credentials[id] = credential
     try {
@@ -188,7 +222,7 @@ export class Sessions {
           request_id: current.refreshRequestId
         }
       )
-      return await this.accept(id, response, current.userId, version)
+      return await this.accept(id, response, current.userId, version, current.embedded)
     } catch (error) {
       if (error instanceof RequestError && [401, 403].includes(error.status)) {
         this.unchanged(id, version)
@@ -219,29 +253,68 @@ export class Sessions {
     }
   }
 
-  async signInWithBrowser(id: string, provider: string): Promise<boolean> {
+  // Only a successful sign-in in this connection's own main frame can start
+  // an embedded grant. Challenge and anonymous refresh responses set no session.
+  watchSignIn(connection: Connection, guest: Electron.WebContents): void {
+    const profile = guest.session
+    const root = endpoint(connection.url, 'api/v1/auths/')
+    const paths = new Set([
+      'signin',
+      'signup',
+      'ldap',
+      'mfa/verify',
+      'mfa/enroll/confirm',
+      'sessions/refresh/browser'
+    ])
+    profile.webRequest.onCompleted((details) => {
+      if (
+        guest.isDestroyed() ||
+        details.webContentsId !== guest.id ||
+        details.frame !== guest.mainFrame ||
+        details.method !== 'POST' ||
+        details.statusCode !== 200 ||
+        !details.url.startsWith(root) ||
+        !paths.has(details.url.slice(root.length)) ||
+        this.store.credentials[connection.id] ||
+        this.browsers.has(connection.id)
+      )
+        return
+      void this.signInWithBrowser(connection.id).catch((error) => {
+        if (!guest.isDestroyed()) this.failed(connection.id, String(error))
+      })
+    })
+    guest.once('destroyed', () => profile.webRequest.onCompleted(null))
+  }
+
+  async signInWithBrowser(id: string, provider?: string): Promise<boolean> {
     if (this.browsers.has(id)) throw new Error('Browser sign-in is already open.')
     const version = this.versions.get(id) ?? 0
     const connection = this.connection(id)
-    const config = await this.request<{
-      features?: { auth_sessions?: boolean }
-      oauth?: { providers?: Record<string, unknown> }
-    }>(id, 'api/config')
+    const profile = connectionSession(connection)
+    if (provider === undefined) {
+      const cookies = await profile.cookies.get({
+        url: endpoint(connection.url, 'api/v1/auths/'),
+        name: 'refresh_token',
+        httpOnly: true
+      })
+      if (!cookies.length) return false
+    } else {
+      const config = await this.request<{
+        features?: { auth_sessions?: boolean }
+        oauth?: { providers?: Record<string, unknown> }
+      }>(id, 'api/config')
+      this.unchanged(id, version)
+      if (!Object.hasOwn(config.oauth?.providers ?? {}, provider))
+        throw new Error('This WebUI does not support this sign-in provider.')
+      if (
+        !config.features?.auth_sessions ||
+        Object.keys(connection.headers ?? {}).length > 0 ||
+        (await accessHeaders(profile, endpoint(connection.url, 'api/config'), connection)).Cookie
+      )
+        return false
+    }
     this.unchanged(id, version)
-    if (!Object.hasOwn(config.oauth?.providers ?? {}, provider))
-      throw new Error('This WebUI does not support this sign-in provider.')
-    if (
-      !config.features?.auth_sessions ||
-      Object.keys(connection.headers ?? {}).length > 0 ||
-      (
-        await accessHeaders(
-          connectionSession(connection),
-          endpoint(connection.url, 'api/config'),
-          connection
-        )
-      ).Cookie
-    )
-      return false
+    if (this.browsers.has(id)) return false
     const verifier = randomBytes(32).toString('base64url')
     const state = randomBytes(32).toString('base64url')
     const path = '/callback/' + randomBytes(24).toString('base64url')
@@ -307,12 +380,46 @@ export class Sessions {
         }
       )
       this.unchanged(id, version)
-      await shell.openExternal(
-        endpoint(connection.url, 'auth/sessions/' + encodeURIComponent(pending.session_id)) +
-          '?provider=' +
-          encodeURIComponent(provider)
-      )
-      const code = await callback
+      let code: string
+      if (provider !== undefined) {
+        await shell.openExternal(
+          endpoint(connection.url, 'auth/sessions/' + encodeURIComponent(pending.session_id)) +
+            '?provider=' +
+            encodeURIComponent(provider)
+        )
+        code = await callback
+      } else {
+        // The guest already completed password, LDAP, MFA or an embedded OAuth
+        // flow. Only the approval request uses its HttpOnly cookies.
+        const approval = await profile.fetch(
+          endpoint(
+            connection.url,
+            'api/v1/auths/sessions/' + encodeURIComponent(pending.session_id) + '/authorize'
+          ),
+          {
+            method: 'POST',
+            credentials: 'include',
+            headers: { Origin: new URL(connection.url).origin },
+            redirect: 'error',
+            signal: AbortSignal.timeout(20000)
+          }
+        )
+        if (!approval.ok) throw new RequestError(approval.status)
+        const result = (await approval.json()) as { redirect_uri: string }
+        const redirect = new URL(result.redirect_uri)
+        const value = redirect.searchParams.get('code')
+        if (
+          redirect.origin + redirect.pathname !== redirectURI ||
+          redirect.username ||
+          redirect.password ||
+          redirect.hash ||
+          redirect.searchParams.get('state') !== state ||
+          !value ||
+          value.length > 8192
+        )
+          throw new Error('Invalid WebUI sign-in callback.')
+        code = value
+      }
       this.unchanged(id, version)
       const result = await this.request<SessionResponse>(
         id,
@@ -330,7 +437,7 @@ export class Sessions {
       const existing = this.store.credentials[id]
       if (existing && existing.userId !== info.id)
         throw new Error('Sign out before changing accounts.')
-      await this.accept(id, result, info.id, version)
+      await this.accept(id, result, info.id, version, provider === undefined)
       return true
     } finally {
       clearTimeout(timer)
