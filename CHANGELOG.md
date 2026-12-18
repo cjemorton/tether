@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-17
+
+### Added
+
+- **Sign in with Open WebUI 0.14.2.** When you sign in to Open WebUI in Tether, Open Terminal and your integrations now connect automatically after you finish any two-step verification. This works with the new sign-in system in 0.14.2 and with older versions of Open WebUI.
+- **Approve this computer from Tether.** If Open WebUI restores an earlier sign-in and needs to verify your identity before connecting this computer, Tether opens a confirmation window. You can confirm with your password or your usual sign-in provider.
+
+### Fixed
+
+- **Sign in again after a server upgrade.** If Open WebUI rejects an old saved login, Tether clears it so you can sign in again. Tether keeps your saved login if the connection drops temporarily.
+- **Premature “Sign in again” message.** Tether could ask you to sign in again while Open WebUI was still finishing your first sign-in. Tether now waits for that step to finish before connecting your computer.
+- **Both Open Terminal restart buttons apply your file restrictions.** Previously, “Restart to apply” could discard your changes and leave Open Terminal running with unrestricted file access. Now both “Restart to apply” and “Apply and restart” save the “Restrict file access” switch, workspace folder, and network access setting.
+- **Workspace errors appear below “Restrict file access”.** With restrictions turned on, both restart buttons stay disabled until you choose a folder. If Tether rejects the folder, it keeps your edits so you can correct them and try again.
+
 ## [0.1.16] - 2026-11-16
 
 ### Added
