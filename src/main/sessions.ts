@@ -326,8 +326,17 @@ export class Sessions {
       }
     )
     if (sessionId && response.status === 403) {
-      const error = (await response.json().catch(() => null)) as { detail?: string } | null
-      if (error?.detail === 'reauthentication_required') throw new ConfirmationRequired()
+      const error = (await response.json().catch(() => null)) as {
+        detail?: string | { code?: string }
+      } | null
+      const detail = error?.detail
+      // Open WebUI 0.14.2 asks for device approval with a detail object before
+      // the browser authorize call succeeds. Show the same confirmation window.
+      if (
+        detail === 'reauthentication_required' ||
+        (detail && typeof detail === 'object' && detail.code === 'confirm_device_login')
+      )
+        throw new ConfirmationRequired()
     }
     if (!response.ok) throw new RequestError(response.status)
     return response.json() as Promise<T>
